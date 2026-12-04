@@ -161,6 +161,7 @@ This work relies on the following technologies and libraries:
 
  - [.NET Framework](https://dotnet.microsoft.com/en-us/download/dotnet-framework)
  - [CButtonLib](https://www.codeproject.com/Articles/26622/Custom-Button-Control-with-Gradient-Colors-and-Ext)
+ - [Imgur API](https://apidocs.imgur.com/) — image hosting, uploads and account authorization. The Imgur name and logo are trademarks of their respective owner.
 
 ## ⚠️ Disclaimer
 
