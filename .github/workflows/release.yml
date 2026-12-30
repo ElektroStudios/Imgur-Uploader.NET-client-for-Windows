@@ -1,0 +1,189 @@
+# Build and test the Windows application and prepare its Inno Setup distribution.
+# Releases are never published automatically; draft mode requires manual publication.
+name: Publish Release
+
+on:
+  # Expose the Run workflow button in the GitHub Actions interface.
+  workflow_dispatch:
+    inputs:
+      # build-only: generate downloadable files without creating a tag or release.
+      # draft: create a draft release for manual review and publication.
+      mode:
+        description: Publication mode
+        type: choice
+        required: true
+        default: build-only
+        options:
+          - build-only
+          - draft
+
+# Default to read-only access.
+permissions:
+  contents: read
+
+jobs:
+  # Follow the existing AppVeyor restore, build and test procedure.
+  build:
+    runs-on: windows-2025-vs2026
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          submodules: recursive
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
+
+      - name: Restore and build solution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $solution = 'Source/Imgur Uploader.NET.sln'
+
+          # Match AppVeyor's restore and build procedure on the isolated runner.
+          & dotnet nuget locals all --clear
+          if ($LASTEXITCODE -ne 0) {
+              throw "NuGet cache cleanup failed: $LASTEXITCODE"
+          }
+
+          & nuget.exe restore $solution
+          if ($LASTEXITCODE -ne 0) {
+              throw "NuGet restore failed: $LASTEXITCODE"
+          }
+
+          # Preserve the classic WinForms project's resource settings.
+          & msbuild.exe $solution /p:Configuration=Release /p:GenerateResourceUsePreserializedResources=false /maxcpucount
+          if ($LASTEXITCODE -ne 0) {
+              throw "MSBuild failed: $LASTEXITCODE"
+          }
+
+      - name: Run .NET Framework unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $project = 'Source/Imgur Uploader.NET.Tests/Imgur Uploader.Net.Tests.vbproj'
+          $results = Join-Path $env:RUNNER_TEMP 'imgur-uploader-test-results'
+
+          # Verify actual MSTest execution without rebuilding or using live accounts.
+          & dotnet test $project -c Release --no-build --results-directory $results --logger 'trx;LogFileName=results.trx'
+          if ($LASTEXITCODE -ne 0) {
+              throw "Unit tests failed: $LASTEXITCODE"
+          }
+
+          [xml]$report = Get-Content -LiteralPath (Join-Path $results 'results.trx') -Raw
+          $counters = $report.SelectSingleNode("//*[local-name()='ResultSummary']/*[local-name()='Counters']")
+          if ($null -eq $counters) {
+              throw 'Missing test result counters.'
+          }
+          $total = [int]$counters.GetAttribute('total')
+          $executed = [int]$counters.GetAttribute('executed')
+          $passed = [int]$counters.GetAttribute('passed')
+          if ($total -le 0 -or $executed -ne $total -or $passed -ne $total) {
+              throw "Incomplete test execution: $passed passed, $executed executed, $total total."
+          }
+
+      - name: Stage application binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Copy only the fresh application output, never the test project.
+          $source = Join-Path $env:GITHUB_WORKSPACE 'Source/Imgur Uploader.NET/bin/Release'
+          $target = Join-Path $env:RUNNER_TEMP 'application'
+          foreach ($name in @('ImgurUploader.exe', 'ImgurUploader.exe.config', 'ImgurUploader.ini', 'CButtonLib.dll', 'System.Buffers.dll', 'System.Memory.dll', 'System.Numerics.Vectors.dll', 'System.Runtime.CompilerServices.Unsafe.dll')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $source $name) -PathType Leaf)) {
+                  throw "Required distribution file missing: $name"
+              }
+          }
+
+          # Ensure the INI is the tracked template, not a local account configuration.
+          $template = Join-Path $env:GITHUB_WORKSPACE 'Source/Imgur Uploader.NET/ImgurUploader.ini'
+          $compiledIni = Join-Path $source 'ImgurUploader.ini'
+          if ((Get-FileHash -LiteralPath $template).Hash -ne (Get-FileHash -LiteralPath $compiledIni).Hash) {
+              throw 'The output INI differs from the repository template.'
+          }
+
+          New-Item -ItemType Directory -Path $target | Out-Null
+          Get-ChildItem -LiteralPath $source -Force |
+              Copy-Item -Destination $target -Recurse -Force
+
+      - name: Preserve installer icon resources
+        shell: python
+        run: |
+          import os
+          import zipfile
+          from pathlib import Path
+
+          # These three shell integration icons exist only in the legacy installer
+          # payload. Preserve their original bytes; never copy its old binaries or INI.
+          archive_path = Path(os.environ['GITHUB_WORKSPACE']) / '# Inno Setup Source-Code.zip'
+          target = Path(os.environ['RUNNER_TEMP']) / 'application'
+          names = (
+              'ImgurUploader.OpenFile.ico',
+              'ImgurUploader.Run.ico',
+              'ImgurUploader.Title.ico',
+          )
+          with zipfile.ZipFile(archive_path) as archive:
+              for name in names:
+                  entry = archive.getinfo(f'{{app}}/{name}')
+                  if entry.is_dir():
+                      raise ValueError(f'Expected an icon file: {entry.filename}')
+                  data = archive.read(entry)
+                  if len(data) < 6 or data[:4] != bytes((0, 0, 1, 0)):
+                      raise ValueError(f'Invalid icon resource: {entry.filename}')
+                  destination = target / name
+                  if destination.exists():
+                      if not destination.is_file() or destination.read_bytes() != data:
+                          raise ValueError(f'Conflicting icon resource: {name}')
+                  else:
+                      destination.write_bytes(data)
+                  print(f'Included original installer icon: {name}')
+
+      - name: Upload application binaries
+        uses: actions/upload-artifact@v4
+        with:
+          # Intermediate artifact consumed by the reusable release workflow.
+          name: application
+          path: ${{ runner.temp }}/application/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
+  # Package the tested application and optionally create a draft release.
+  release:
+    needs: build
+    permissions:
+      contents: write
+    uses: ElektroStudios/Reusable-Workflows/.github/workflows/inno-setup-release.yml@main
+    with:
+      # Exact repository-relative name of the original Inno Setup source archive.
+      installer-archive: '# Inno Setup Source-Code.zip'
+
+      # Repository-relative path to the version-specific release notes.
+      changelog-path: 'Docs/CHANGELOG.md'
+
+      # Main executable in the uploaded application artifact.
+      # Its Windows FileVersion determines the distribution version (2.1.0.0 -> 2.1.0).
+      executable: 'ImgurUploader.exe'
+
+      # Replace the old {app} payload with the freshly compiled application.
+      # The required shell integration icons have already been staged above.
+      # The original tracked ZIP and its installer settings remain unchanged.
+      replace-app-payload: true
+
+      # Exclude PDB symbols and assembly XML documentation from both packages.
+      # Preserve the INI template, EXE.config, icons and runtime dependencies.
+      remove-dotnet-development-files: true
+
+      # Preserve the installer product name and use the standard release suffixes.
+      asset-prefix: 'Imgur Uploader'
+      installer-name-format: '{prefix} v{version} SETUP.exe'
+      archive-name-format: '{prefix} v{version} PORTABLE.zip'
+
+      # Name of the intermediate artifact containing the staged distribution files.
+      artifact-name: application
+
+      # Both modes always generate the installer and application ZIP.
+      mode: ${{ inputs.mode }}
