@@ -113,33 +113,27 @@ jobs:
         shell: python
         run: |
           import os
-          import zipfile
           from pathlib import Path
 
-          # These three shell integration icons exist only in the legacy installer
-          # payload. Preserve their original bytes; never copy its old binaries or INI.
-          archive_path = Path(os.environ['GITHUB_WORKSPACE']) / '# Inno Setup Source-Code.zip'
+          # Stage the tracked shell integration icons without copying legacy binaries or INI files.
+          workspace = Path(os.environ['GITHUB_WORKSPACE'])
           target = Path(os.environ['RUNNER_TEMP']) / 'application'
           names = (
               'ImgurUploader.OpenFile.ico',
               'ImgurUploader.Run.ico',
               'ImgurUploader.Title.ico',
           )
-          with zipfile.ZipFile(archive_path) as archive:
-              for name in names:
-                  entry = archive.getinfo(f'{{app}}/{name}')
-                  if entry.is_dir():
-                      raise ValueError(f'Expected an icon file: {entry.filename}')
-                  data = archive.read(entry)
-                  if len(data) < 6 or data[:4] != bytes((0, 0, 1, 0)):
-                      raise ValueError(f'Invalid icon resource: {entry.filename}')
-                  destination = target / name
-                  if destination.exists():
-                      if not destination.is_file() or destination.read_bytes() != data:
-                          raise ValueError(f'Conflicting icon resource: {name}')
-                  else:
-                      destination.write_bytes(data)
-                  print(f'Included original installer icon: {name}')
+          for name in names:
+              data = (workspace / 'Assets' / name).read_bytes()
+              if len(data) < 6 or data[:4] != bytes((0, 0, 1, 0)):
+                  raise ValueError(f'Invalid icon resource: {name}')
+              destination = target / name
+              if destination.exists():
+                  if not destination.is_file() or destination.read_bytes() != data:
+                      raise ValueError(f'Conflicting icon resource: {name}')
+              else:
+                  destination.write_bytes(data)
+              print(f'Included tracked installer icon: {name}')
 
       - name: Upload application binaries
         uses: actions/upload-artifact@v4
@@ -171,7 +165,7 @@ jobs:
       # Replace the old {app} payload with the freshly compiled application.
       # The required shell integration icons have already been staged above.
       # The original tracked ZIP and its installer settings remain unchanged.
-      replace-app-payload: true
+      replace-app-payload: false
 
       # Exclude PDB symbols and assembly XML documentation from both packages.
       # Preserve the INI template, EXE.config, icons and runtime dependencies.
